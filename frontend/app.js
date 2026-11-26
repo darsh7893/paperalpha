@@ -199,9 +199,78 @@ async function refreshTrades(){
     const t = await j('/api/trades?limit=20');
     document.getElementById('trades').innerHTML = t.length ? t.map(x => {
       const d = new Date(x.ts*1000).toLocaleString();
+      const cost = x.total_cost ? ` · costs $${x.total_cost.toFixed(2)}${x.partial_fill ? ' · partial fill' : ''}` : '';
       return `<div class="titem"><b>${x.side.toUpperCase()}</b> ${x.qty} ${x.symbol} @ $${x.price.toFixed(2)} · ${x.bot}<br>
-        <span style="color:#5b6378">${d} — ${x.reason || ''}${x.pnl ? ' · P&L $'+x.pnl.toFixed(2) : ''}</span></div>`;
+        <span style="color:#5b6378">${d} — ${x.reason || ''}${x.pnl ? ' · P&L $'+x.pnl.toFixed(2) : ''}${cost}</span></div>`;
     }).join('') : '<div class="empty">No trades yet. Bots run every 15 min.</div>';
+  } catch(e) {}
+}
+
+async function refreshMode(){
+  try {
+    const m = await j('/api/mode');
+    const s = await j('/api/status');
+    const badge = document.getElementById('modeBadge');
+    badge.textContent = m.realistic ? 'ON — realistic' : 'OFF — fantasy';
+    badge.className = 'sent ' + (m.realistic ? 'pos' : 'neg');
+    document.getElementById('modeInfo').textContent =
+      `Spread ${m.spread_bps}bps · slippage ${m.slippage_bps}bps+ · $${m.commission_per_share}/share (min $${m.commission_min}) · FX ${m.fx_bps}bps · max 1% of daily volume.`;
+    const f = s.friction || {};
+    document.getElementById('friction').innerHTML = f.trades
+      ? `Friction paid so far: <b>$${f.total_cost}</b> on ${f.trades} trades · gross P&L $${f.gross_pnl} → net $${f.net_pnl}`
+      : 'No trades yet — friction will show here once the bots trade.';
+    const btn = document.getElementById('modeToggle');
+    btn.textContent = m.realistic ? 'Switch to fantasy (free fills)' : 'Switch to realistic';
+    btn.onclick = async () => {
+      await j('/api/mode', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({realistic: !m.realistic})});
+      refreshMode();
+    };
+  } catch(e) {}
+}
+
+async function refreshRules(){
+  try {
+    const rules = await j('/api/rules');
+    document.getElementById('rules').innerHTML = rules.length ? rules.map(r =>
+      `<div class="titem">${r.text} <span style="color:#5b6378">(${r.kind}${r.symbol ? ' · ' + r.symbol : ''}${r.max_usd ? ' · $' + r.max_usd : ''})</span>
+       <button data-del="${r.id}" style="width:auto;padding:4px 8px;margin-left:6px">✕</button></div>`
+    ).join('') : '<div class="empty">No nudges yet.</div>';
+    document.querySelectorAll('#rules [data-del]').forEach(b => b.onclick = async () => {
+      await fetch('/api/rules/' + b.dataset.del, {method: 'DELETE'});
+      refreshRules();
+    });
+  } catch(e) {}
+}
+
+async function refreshReview(){
+  try {
+    const {review} = await j('/api/review/latest');
+    const el = document.getElementById('review');
+    if (!review) { el.innerHTML = '<div class="empty">No review yet — tap below to generate one.</div>'; return; }
+    const s = review.summary || {};
+    const d = new Date(review.created_at * 1000).toLocaleDateString();
+    const bots = Object.entries(s.by_bot || {}).map(([n, b]) =>
+      `<div>${n}: ${b.trades} trades · ${b.win_rate}% win · net $${b.net_pnl} (cost $${b.cost})</div>`).join('');
+    el.innerHTML = `
+      <div class="hint">Review from ${d} · ${s.trades_closed} closed trades · net $${s.net_pnl} (gross $${s.gross_pnl}, friction $${s.friction_paid})</div>
+      ${bots || '<div class="empty">No closed trades in this period yet.</div>'}
+      ${(review.proposals || []).map(p => `
+        <div class="titem"><b>${p.title}</b><br><span style="color:#5b6378">${p.why}</span><br>
+        <span style="font-size:12px">Change: ${p.change && p.change.type === 'param' ? p.change.bot + '.' + p.change.key + ': ' + p.change.old + ' → ' + p.change.new : p.change && p.change.text ? p.change.text : 'none'}</span><br>
+        <span style="color:#5b6378;font-size:12px">Risk: ${p.risk || ''}</span><br>
+        ${p.status === 'pending'
+          ? `<button data-ok="${p.id}" style="width:auto;padding:6px 10px;margin:6px 6px 0 0">Approve</button><button data-no="${p.id}" style="width:auto;padding:6px 10px;margin-top:6px">Reject</button>`
+          : `<span class="sent ${p.status === 'approved' ? 'pos' : 'neg'}">${p.status}${p.applied ? ' — ' + p.applied : ''}</span>`}
+        </div>`).join('')}`;
+    el.querySelectorAll('[data-ok]').forEach(b => b.onclick = async () => {
+      await j(`/api/review/${review.id}/proposal/${b.dataset.ok}/approve`, {method:'POST'});
+      refreshReview();
+    });
+    el.querySelectorAll('[data-no]').forEach(b => b.onclick = async () => {
+      await j(`/api/review/${review.id}/proposal/${b.dataset.no}/reject`, {method:'POST'});
+      refreshReview();
+    });
   } catch(e) {}
 }
 
@@ -226,6 +295,9 @@ function refresh(){
   refreshWatch();
   refreshTrades();
   refreshSettings();
+  refreshMode();
+  refreshRules();
+  refreshReview();
 }
 
 async function boot(){
@@ -236,6 +308,23 @@ async function boot(){
     appEl.style.display = 'block';
     document.getElementById('sellAll').onclick = async () => {
       if (confirm('Sell all positions?')) { await j('/api/sell_all', {method:'POST'}); refresh(); }
+    };
+    document.getElementById('nudgeGo').onclick = async () => {
+      const inp = document.getElementById('nudgeText');
+      const msg = document.getElementById('nudgeMsg');
+      if (!inp.value.trim()) return;
+      try {
+        const r = await j('/api/rules', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({text: inp.value})});
+        msg.textContent = '✓ ' + (r.note || 'Added');
+        inp.value = '';
+        refreshRules();
+      } catch(e) { msg.textContent = e.message; }
+    };
+    document.getElementById('reviewGo').onclick = async () => {
+      document.getElementById('review').innerHTML = '<div class="empty">Generating review…</div>';
+      try { await j('/api/review/generate', {method:'POST'}); } catch(e) {}
+      refreshReview();
     };
     document.getElementById('logout').onclick = async () => {
       await j('/api/logout', {method: 'POST'});

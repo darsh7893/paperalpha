@@ -15,8 +15,8 @@ def reweight():
     stats = db.get_bot_stats()
     scored = {}
     for bot, s in stats.items():
-        if bot == "ensemble":
-            continue
+        if bot in ("ensemble", "manual"):
+            continue  # manual trades are Darsh's, not a bot to reweight
         trades = s["trades"] or 0
         if trades < 3:
             scored[bot] = 1.0  # not enough data — keep neutral

@@ -9,7 +9,7 @@ import sqlite3, os, time, json, hashlib, hmac, secrets, threading
 
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "..", "trades.db"))
 DB_PATH = os.path.abspath(DB_PATH)
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _PG_URL = os.environ.get("DATABASE_URL", "").strip()
 _tls = threading.local()
@@ -97,6 +97,7 @@ def _schema(pg):
             salt TEXT NOT NULL,
             is_admin INTEGER DEFAULT 0,
             bot_enabled INTEGER DEFAULT 1,
+            realistic_mode INTEGER DEFAULT 1,
             created_at {real}
         );
         CREATE TABLE sessions (
@@ -120,7 +121,28 @@ def _schema(pg):
             id {auto},
             user_id INTEGER NOT NULL,
             ts {real}, symbol TEXT, side TEXT, qty {real}, price {real},
-            bot TEXT, reason TEXT, pnl {real} DEFAULT 0
+            bot TEXT, reason TEXT, pnl {real} DEFAULT 0,
+            fantasy_price {real} DEFAULT 0, fill_price {real} DEFAULT 0,
+            qty_requested {real} DEFAULT 0, slippage_cost {real} DEFAULT 0,
+            commission {real} DEFAULT 0, fx_cost {real} DEFAULT 0,
+            total_cost {real} DEFAULT 0, mode TEXT DEFAULT 'realistic',
+            partial_fill INTEGER DEFAULT 0, gross_pnl {real} DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS user_rules (
+            id {auto},
+            user_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            kind TEXT DEFAULT 'nudge',
+            symbol TEXT DEFAULT '',
+            max_usd {real} DEFAULT 0,
+            active INTEGER DEFAULT 1,
+            created_at {real}
+        );
+        CREATE TABLE IF NOT EXISTS reviews (
+            id {auto},
+            created_at {real}, period_start {real}, period_end {real},
+            summary TEXT DEFAULT '{{}}', proposals TEXT DEFAULT '[]',
+            status TEXT DEFAULT 'pending'
         );
         CREATE TABLE IF NOT EXISTS bot_stats (
             bot TEXT PRIMARY KEY,
@@ -134,13 +156,52 @@ def _schema(pg):
         );
         """
 
+def _set_version(c, v):
+    if _is_pg():
+        c.execute("INSERT INTO meta (k, v) VALUES ('schema_version', ?) "
+                  "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", (str(v),))
+    else:
+        c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)", (str(v),))
+
+def _migrate_v3(c):
+    """v2 -> v3 in place: keep all accounts/trades, add cost + review tables."""
+    pg = _is_pg()
+    real = "DOUBLE PRECISION" if pg else "REAL"
+    # new trade cost columns (ignore if already there)
+    for col, typ in [
+        ("fantasy_price", real), ("fill_price", real), ("qty_requested", real),
+        ("slippage_cost", real), ("commission", real), ("fx_cost", real),
+        ("total_cost", real), ("mode", "TEXT"), ("partial_fill", "INTEGER"),
+        ("gross_pnl", real),
+    ]:
+        try:
+            c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ} DEFAULT 0")
+        except Exception:
+            pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN realistic_mode INTEGER DEFAULT 1")
+    except Exception:
+        pass
+    # new tables (fresh installs get them from _schema; existing DBs need them here)
+    c.execute(f"""CREATE TABLE IF NOT EXISTS user_rules (
+        id {'SERIAL PRIMARY KEY' if pg else 'INTEGER PRIMARY KEY AUTOINCREMENT'},
+        user_id INTEGER NOT NULL, text TEXT NOT NULL, kind TEXT DEFAULT 'nudge',
+        symbol TEXT DEFAULT '', max_usd {real} DEFAULT 0,
+        active INTEGER DEFAULT 1, created_at {real})""")
+    c.execute(f"""CREATE TABLE IF NOT EXISTS reviews (
+        id {'SERIAL PRIMARY KEY' if pg else 'INTEGER PRIMARY KEY AUTOINCREMENT'},
+        created_at {real}, period_start {real}, period_end {real},
+        summary TEXT DEFAULT '{{}}', proposals TEXT DEFAULT '[]',
+        status TEXT DEFAULT 'pending')""")
+    _set_version(c, 3)
+
 def init():
     c = conn()
     c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
     row = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
     ver = int(row["v"]) if row else 0
-    if ver < SCHEMA_VERSION:
-        # Experiment stage: rebuild into the multi-user schema.
+    if ver == 0:
+        # Fresh install: full schema.
         c.executescript(_schema(_is_pg()))
         for bot in ("news", "momentum", "ensemble"):
             if _is_pg():
@@ -148,11 +209,12 @@ def init():
                           (bot, time.time()))
             else:
                 c.execute("INSERT OR IGNORE INTO bot_stats (bot, updated_at) VALUES (?, ?)", (bot, time.time()))
-        if _is_pg():
-            c.execute("INSERT INTO meta (k, v) VALUES ('schema_version', ?) "
-                      "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", (str(SCHEMA_VERSION),))
-        else:
-            c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        _set_version(c, SCHEMA_VERSION)
+    elif ver < SCHEMA_VERSION:
+        # Upgrade in place — never drop user data.
+        if ver < 3:
+            _migrate_v3(c)
+        _set_version(c, SCHEMA_VERSION)
     c.commit(); c.close()
 
 # ---------- auth ----------
@@ -273,11 +335,150 @@ def upsert_position(uid, sym, qty, avg_price):
                   (uid, sym, qty, avg_price, qty, avg_price))
     c.commit(); c.close()
 
-def log_trade(uid, ts, symbol, side, qty, price, bot, reason, pnl=0):
+def log_trade(uid, ts, symbol, side, qty, price, bot, reason, pnl=0, fill=None, gross_pnl=None):
+    """fill: dict from realistic.simulate_fill (or None for legacy rows)."""
+    f = fill or {}
     c = conn()
-    c.execute("INSERT INTO trades(user_id, ts, symbol, side, qty, price, bot, reason, pnl) "
-              "VALUES(?,?,?,?,?,?,?,?,?)",
-              (uid, ts, symbol, side, qty, price, bot, reason, pnl))
+    try:
+        c.execute("INSERT INTO trades(user_id, ts, symbol, side, qty, price, bot, reason, pnl,"
+                  " fantasy_price, fill_price, qty_requested, slippage_cost, commission,"
+                  " fx_cost, total_cost, mode, partial_fill, gross_pnl) "
+                  "VALUES(" + ",".join(["?"] * 19) + ")",
+                  (uid, ts, symbol, side, qty, price, bot, reason, pnl,
+                   f.get("fantasy_price", price), f.get("fill_price", price),
+                   f.get("qty_requested", qty),
+                   (f.get("spread_cost", 0) or 0) + (f.get("slippage_cost", 0) or 0),
+                   f.get("commission", 0), f.get("fx_cost", 0), f.get("total_cost", 0),
+                   "realistic" if f.get("total_cost") else "fantasy",
+                   1 if f.get("partial") else 0,
+                   gross_pnl if gross_pnl is not None else pnl))
+    except Exception:
+        # very old DB without the new columns — fall back to the v2 insert
+        c.execute("INSERT INTO trades(user_id, ts, symbol, side, qty, price, bot, reason, pnl) "
+                  "VALUES(?,?,?,?,?,?,?,?,?)",
+                  (uid, ts, symbol, side, qty, price, bot, reason, pnl))
+    c.commit(); c.close()
+
+def friction_totals(uid, since_ts=0):
+    """Total friction paid + what PnL would have been without it."""
+    c = conn()
+    try:
+        r = c.execute("SELECT COALESCE(SUM(total_cost),0) AS c, COALESCE(SUM(pnl),0) AS p,"
+                      " COALESCE(SUM(gross_pnl),0) AS g, COUNT(*) AS n FROM trades"
+                      " WHERE user_id=? AND ts>=?", (uid, since_ts)).fetchone()
+        return {"total_cost": round(float(r["c"] or 0), 2),
+                "net_pnl": round(float(r["p"] or 0), 2),
+                "gross_pnl": round(float(r["g"] or 0), 2),
+                "trades": int(r["n"] or 0)}
+    except Exception:
+        return {"total_cost": 0.0, "net_pnl": 0.0, "gross_pnl": 0.0, "trades": 0}
+    finally:
+        c.close()
+
+# ---------- realistic mode + rules (nudges) ----------
+
+def get_realistic_mode(uid):
+    c = conn()
+    try:
+        r = c.execute("SELECT realistic_mode FROM users WHERE id=?", (uid,)).fetchone()
+        return bool(r["realistic_mode"]) if r and r["realistic_mode"] is not None else True
+    except Exception:
+        return True
+    finally:
+        c.close()
+
+def set_realistic_mode(uid, on):
+    c = conn()
+    try:
+        c.execute("UPDATE users SET realistic_mode=? WHERE id=?", (1 if on else 0, uid))
+    except Exception:
+        pass
+    c.commit(); c.close()
+
+def add_rule(uid, text, kind="nudge", symbol="", max_usd=0.0):
+    c = conn()
+    c.execute("INSERT INTO user_rules(user_id, text, kind, symbol, max_usd, created_at)"
+              " VALUES(?,?,?,?,?,?)", (uid, text.strip(), kind, symbol.upper(), max_usd, time.time()))
+    c.commit(); c.close()
+    return True
+
+def list_rules(uid, active_only=True):
+    c = conn()
+    q = "SELECT * FROM user_rules WHERE user_id=?"
+    if active_only:
+        q += " AND active=1"
+    rows = c.execute(q + " ORDER BY created_at DESC", (uid,)).fetchall()
+    c.close()
+    return [dict(r) for r in rows]
+
+def set_rule_active(rule_id, uid, active):
+    c = conn()
+    c.execute("UPDATE user_rules SET active=? WHERE id=? AND user_id=?",
+              (1 if active else 0, rule_id, uid))
+    c.commit(); c.close()
+
+def delete_rule(rule_id, uid):
+    c = conn()
+    c.execute("DELETE FROM user_rules WHERE id=? AND user_id=?", (rule_id, uid))
+    c.commit(); c.close()
+
+def set_bot_params(bot, params):
+    """Set a bot's params without touching its trade/win counts."""
+    c = conn()
+    c.execute("UPDATE bot_stats SET params=?, updated_at=? WHERE bot=?",
+              (json.dumps(params), time.time(), bot))
+    c.commit(); c.close()
+
+# ---------- weekly reviews ----------
+
+def save_review(period_start, period_end, summary, proposals):
+    c = conn()
+    if _is_pg():
+        cur = c.execute("INSERT INTO reviews(created_at, period_start, period_end, summary, proposals)"
+                        " VALUES(?,?,?,?,?) RETURNING id",
+                        (time.time(), period_start, period_end, json.dumps(summary), json.dumps(proposals)))
+        rid = cur.fetchone()["id"]
+    else:
+        cur = c.execute("INSERT INTO reviews(created_at, period_start, period_end, summary, proposals)"
+                        " VALUES(?,?,?,?,?)",
+                        (time.time(), period_start, period_end, json.dumps(summary), json.dumps(proposals)))
+        rid = cur.lastrowid
+    c.commit(); c.close()
+    return rid
+
+def latest_review():
+    c = conn()
+    r = c.execute("SELECT * FROM reviews ORDER BY created_at DESC LIMIT 1").fetchone()
+    c.close()
+    if not r:
+        return None
+    d = dict(r)
+    try:
+        d["summary"] = json.loads(d["summary"] or "{}")
+        d["proposals"] = json.loads(d["proposals"] or "[]")
+    except Exception:
+        d["summary"] = {}; d["proposals"] = []
+    return d
+
+def list_reviews(limit=10):
+    c = conn()
+    rows = c.execute("SELECT * FROM reviews ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+    c.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["summary"] = json.loads(d["summary"] or "{}")
+            d["proposals"] = json.loads(d["proposals"] or "[]")
+        except Exception:
+            d["summary"] = {}; d["proposals"] = []
+        out.append(d)
+    return out
+
+def update_review_proposals(review_id, proposals, status="pending"):
+    c = conn()
+    c.execute("UPDATE reviews SET proposals=?, status=? WHERE id=?",
+              (json.dumps(proposals), status, review_id))
     c.commit(); c.close()
 
 def recent_trades(uid, limit=100):
@@ -304,6 +505,12 @@ def get_bot_stats():
 def update_bot_stats(bot, won, pnl, weight=None, params=None):
     c = conn()
     s = c.execute("SELECT * FROM bot_stats WHERE bot=?", (bot,)).fetchone()
+    if s is None:
+        # e.g. "manual" sells — previously crashed here (None["trades"]).
+        # Create the row instead of crashing the sell.
+        c.execute("INSERT INTO bot_stats(bot, trades, wins, total_pnl, updated_at)"
+                  " VALUES(?,?,?,?,?)", (bot, 0, 0, 0, time.time()))
+        s = {"trades": 0, "wins": 0, "total_pnl": 0}
     trades = (s["trades"] or 0) + 1
     wins = (s["wins"] or 0) + (1 if won else 0)
     total = (s["total_pnl"] or 0) + pnl

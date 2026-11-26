@@ -44,6 +44,30 @@
 </section>
 
 <section class="card">
+  <h2>💸 Realistic mode <span id="modeBadge" class="sent pos"></span></h2>
+  <div id="modeInfo" class="hint">Loading…</div>
+  <div id="friction" class="hint"></div>
+  <button id="modeToggle" class="mini" type="button">…</button>
+  <div class="hint">Realistic = spread + slippage + commission + FX + 1% volume cap on every fill. Fantasy = old free fills at mid-price, for comparison only.</div>
+</section>
+
+<section class="card">
+  <h2>🗣️ Nudge the bot</h2>
+  <div class="hint">Type plain English — “don’t trade TSLA”, “cap trades at $1000”, “no buys after 2 losses”. I’ll enforce it, or tell you if I can’t.</div>
+  <input id="nudgeText" placeholder="e.g. don't trade TSLA">
+  <button id="nudgeGo" type="button">Add nudge</button>
+  <div id="nudgeMsg" class="hint"></div>
+  <div id="rules"></div>
+</section>
+
+<section class="card">
+  <h2>🔍 Weekly self-review</h2>
+  <div id="review"><div class="empty">No review yet — tap below to generate one from your closed trades.</div></div>
+  <button id="reviewGo" type="button">Generate this week’s review</button>
+  <div class="hint">I look at what actually won/lost after costs, then propose 1–2 changes. Nothing changes until you approve it.</div>
+</section>
+
+<section class="card">
   <h2>💼 Positions</h2>
   <div id="positions"><div class="empty">No open positions yet.</div></div>
   <button id="sellAll" class="danger">Sell everything</button>

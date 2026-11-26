@@ -63,12 +63,36 @@ Neon Postgres database instead — accounts then survive redeploys forever:
 
 Without this var the app falls back to a local SQLite file (fine for local dev).
 
+## Realistic mode — paper that behaves like live (Nov 26, 2026)
+Plain paper fills at mid-price, instantly, for free, in any size — live
+never does that. Realistic mode (default ON, toggle in the app) charges
+every fill: spread 4bps + slippage 8bps (grows with size) + $0.005/share
+commission (min $1) + 0.20% CAD→USD FX, and caps fills at 1% of avg
+daily volume (partial fills). Every trade logs its fantasy price, fill
+price, and cost breakdown, so you can see gross P&L vs net P&L and total
+friction paid. Fantasy mode is kept for comparison only.
+
+## Nudges + weekly self-review — you steer, I watch myself
+- **Nudge the bot** (in the app): type plain English — "don't trade
+  TSLA", "cap trades at $1000", "no buys after 2 losses" — and the
+  engine enforces it on every buy. Unparseable nudges are stored and
+  shown in the review instead of silently ignored.
+- **Weekly self-review** (in the app, or `python bot_runner.py --review`):
+  Muse looks at closed trades, per-bot win rate *after* costs, friction
+  as % of gross, and losing symbols, then proposes 1–2 concrete changes
+  (e.g. raise news buy threshold 0.25 → 0.30, pause NVDA). Nothing
+  changes until you tap Approve — approving applies the param change
+  or adds the rule. Rejecting leaves settings untouched.
+
 ## How the learning works
 1. Every bot decision + outcome is logged to SQLite (`trades.db`)
 2. `learner.py` scores each strategy on rolling 7-day Sharpe / win-rate
 3. Capital allocation rebalances toward winners (epsilon-greedy bandit)
 4. Losing params get mutated slightly (tiny evolutionary step)
 5. Over weeks, the ensemble drifts toward what actually worked *in your paper market*
+6. DB schema v3 migrates in place (no data loss) — trade cost fields,
+   `user_rules`, and `reviews` tables added Nov 26, 2026. Also fixed:
+   manual sells crashed (`update_bot_stats` on a missing "manual" row).
 
 ## Disclaimer
 Educational project. Not financial advice. Paper trading only — this app cannot place real orders.

@@ -88,6 +88,8 @@ def status(u: dict = Depends(current_user)):
     return {
         "equity": round(eq, 2), "cash": round(cash, 2),
         "pnl": round(eq - start, 2), "pnl_pct": round((eq - start) / start * 100, 2),
+        "realistic_mode": db.get_realistic_mode(uid),
+        "friction": db.friction_totals(uid),
         "positions": [
             {**p, "price": get_price(p["symbol"]),
              "value": round(p["qty"] * (get_price(p["symbol"]) or p["avg_price"]), 2)}
@@ -194,6 +196,75 @@ def api_sell_all(u: dict = Depends(current_user)):
 def api_reset(u: dict = Depends(current_user)):
     db.reset_account(u["id"])
     return {"ok": True}
+
+# ---------- realistic mode, rules (nudges), weekly review ----------
+
+class ModeBody(BaseModel):
+    realistic: bool
+
+@app.get("/api/mode")
+def api_get_mode(u: dict = Depends(current_user)):
+    return {"realistic": db.get_realistic_mode(u["id"]),
+            "spread_bps": 4, "slippage_bps": 8, "commission_per_share": 0.005,
+            "commission_min": 1.0, "fx_bps": 20, "max_adv_pct": 0.01,
+            "note": "Realistic: buy at ask+slippage, sell at bid-slippage, "
+                    "$0.005/share (min $1), 0.20% FX, max 1% of daily volume per fill."}
+
+@app.post("/api/mode")
+def api_set_mode(b: ModeBody, u: dict = Depends(current_user)):
+    db.set_realistic_mode(u["id"], b.realistic)
+    return {"ok": True, "realistic": b.realistic}
+
+class NudgeBody(BaseModel):
+    text: str
+
+@app.get("/api/rules")
+def api_rules(u: dict = Depends(current_user)):
+    return db.list_rules(u["id"])
+
+@app.post("/api/rules")
+def api_add_rule(b: NudgeBody, u: dict = Depends(current_user)):
+    from .rules import add_nudge
+    if not b.text.strip():
+        raise HTTPException(400, "empty nudge")
+    return {"ok": True, **add_nudge(u["id"], b.text)}
+
+@app.delete("/api/rules/{rule_id}")
+def api_del_rule(rule_id: int, u: dict = Depends(current_user)):
+    db.delete_rule(rule_id, u["id"])
+    return {"ok": True}
+
+@app.get("/api/review/latest")
+def api_review_latest(u: dict = Depends(current_user)):
+    r = db.latest_review()
+    if not r:
+        return {"review": None}
+    return {"review": r}
+
+@app.get("/api/reviews")
+def api_reviews(u: dict = Depends(current_user)):
+    return db.list_reviews(10)
+
+@app.post("/api/review/generate")
+def api_review_generate(u: dict = Depends(current_user)):
+    from .review import generate_review
+    return generate_review(u["id"], days=7)
+
+@app.post("/api/review/{review_id}/proposal/{proposal_id}/approve")
+def api_proposal_approve(review_id: int, proposal_id: int, u: dict = Depends(current_user)):
+    from .review import apply_proposal
+    r = apply_proposal(review_id, proposal_id, u["id"])
+    if not r.get("ok"):
+        raise HTTPException(404, r.get("error", "not found"))
+    return r
+
+@app.post("/api/review/{review_id}/proposal/{proposal_id}/reject")
+def api_proposal_reject(review_id: int, proposal_id: int, u: dict = Depends(current_user)):
+    from .review import reject_proposal
+    r = reject_proposal(review_id, proposal_id)
+    if not r.get("ok"):
+        raise HTTPException(404, r.get("error", "not found"))
+    return r
 
 # ---------- bot trigger (scheduled job, not users) ----------
 

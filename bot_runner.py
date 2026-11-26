@@ -40,10 +40,17 @@ def run_cycle():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--review", action="store_true", help="generate weekly self-review after the cycle")
     ap.add_argument("--interval", type=int, default=900)
     a = ap.parse_args()
     if a.once:
         run_cycle()
+        if a.review:
+            from backend.review import generate_review
+            print("review:", generate_review(days=7)["id"])
+    elif a.review:
+        from backend.review import generate_review
+        print("review:", generate_review(days=7)["id"])
     else:
         while True:
             try:
